@@ -1,6 +1,6 @@
 import { getArtist } from "./artist";
 import { getStoredArtist, upsertArtist, type Env } from "./db";
-import { CORS_HEADERS, json } from "./utils";
+import { ALLOWED_ORIGIN, CORS_HEADERS, json } from "./utils";
 
 interface ExecutionContextLike {
   waitUntil(promise: Promise<unknown>): void;
@@ -24,6 +24,16 @@ export default {
   ): Promise<Response> {
     if (request.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+
+    const origin = request.headers.get("Origin");
+    const referer = request.headers.get("Referer");
+    const isAllowed =
+      origin === ALLOWED_ORIGIN ||
+      Boolean(referer && referer.startsWith(`${ALLOWED_ORIGIN}/`));
+
+    if (!isAllowed) {
+      return json({ error: "Forbidden" }, 403, { "Cache-Control": "no-store" });
     }
 
     const url = new URL(request.url);
@@ -66,7 +76,8 @@ export default {
           const cached = await edgeCache.match(request);
           if (cached) {
             const headers = new Headers(cached.headers);
-            headers.set("Access-Control-Allow-Origin", "*");
+            headers.set("Access-Control-Allow-Origin", ALLOWED_ORIGIN);
+            headers.set("Vary", "Origin");
             headers.set("X-Cache", "EDGE-HIT");
             return new Response(cached.body, {
               status: cached.status,
