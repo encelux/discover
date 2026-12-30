@@ -5,10 +5,7 @@ compatibility_date = "2026-03-05"
 [observability]
 enabled = true
 
-# After running: wrangler d1 create ytify-discover
-# uncomment and paste database_id, then run:
-# wrangler d1 migrations apply ytify-discover --remote
-# [[d1_databases]]
-# binding = "DISCOVER_DB"
-# database_name = "ytify-discover"
-# database_id = "PASTE_DATABASE_ID_HERE"
+[[d1_databases]]
+binding = "DISCOVER_DB"
+database_name = "ytify-discover"
+database_id = "5912694c-ffd4-4982-9890-2ba5fcf6ff11"
