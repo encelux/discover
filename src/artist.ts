@@ -26,6 +26,22 @@ export interface ArtistAlbum {
   author: string;
 }
 
+export interface ArtistPlaylist {
+  id: string;
+  name: string;
+  img: string;
+  author: string;
+  type: "playlist";
+}
+
+export interface RelatedArtist {
+  id: string;
+  name: string;
+  img: string;
+  subscribers: string;
+  type: "artist";
+}
+
 export interface ArtistResponse {
   id: string;
   name: string;
@@ -33,6 +49,8 @@ export interface ArtistResponse {
   items: ArtistSong[];
   albums: ArtistAlbum[];
   eps: ArtistAlbum[];
+  featuredOn: ArtistPlaylist[];
+  relatedArtists: RelatedArtist[];
   type: "artist";
 }
 
@@ -100,6 +118,20 @@ function getSections(payload: any): any[] {
     payload?.contents?.singleColumnBrowseResultsRenderer?.tabs?.[0]?.tabRenderer
       ?.content?.sectionListRenderer?.contents || []
   );
+}
+
+function findCarouselContents(
+  sections: any[],
+  titleMatch: (t: string) => boolean,
+): any[] {
+  const section = sections.find((s) => {
+    const headerTitle = rawText(
+      s?.musicCarouselShelfRenderer?.header
+        ?.musicCarouselShelfBasicHeaderRenderer?.title,
+    );
+    return headerTitle && titleMatch(headerTitle);
+  });
+  return section?.musicCarouselShelfRenderer?.contents || [];
 }
 
 function parseSongItem(
@@ -237,6 +269,68 @@ function mapDiscographyRow(row: any, author: string) {
   };
 }
 
+function parseFeaturedOn(sections: any[], fallbackName: string): ArtistPlaylist[] {
+  const contents = findCarouselContents(sections, (t) => {
+    const lower = t.toLowerCase();
+    return lower === "featured on" || lower.includes("featured");
+  });
+
+  return contents
+    .map((entry): ArtistPlaylist | null => {
+      const row = entry?.musicTwoRowItemRenderer;
+      if (!row) return null;
+      const rawId: string = row.navigationEndpoint?.browseEndpoint?.browseId || "";
+      const id = rawId.startsWith("VL") ? rawId.slice(2) : rawId;
+      if (!id) return null;
+
+      let author = rawText(row.subtitle) || fallbackName || "YouTube Music";
+      if (author.trim().toLowerCase() === "playlist • youtube music") {
+        author = "";
+      }
+
+      const thumbs =
+        row.thumbnailRenderer?.musicThumbnailRenderer?.thumbnail?.thumbnails || [];
+
+      return {
+        id,
+        name: rawText(row.title),
+        img: formatThumbnailId(getThumbnail(thumbs)),
+        author,
+        type: "playlist",
+      };
+    })
+    .filter((p): p is ArtistPlaylist => p !== null);
+}
+
+function parseRelatedArtists(sections: any[]): RelatedArtist[] {
+  const contents = findCarouselContents(sections, (t) => {
+    const lower = t.toLowerCase();
+    return (
+      lower.includes("fans might also like") || lower.includes("similar")
+    );
+  });
+
+  return contents
+    .map((entry): RelatedArtist | null => {
+      const row = entry?.musicTwoRowItemRenderer;
+      if (!row) return null;
+      const id: string = row.navigationEndpoint?.browseEndpoint?.browseId || "";
+      if (!id) return null;
+
+      const thumbs =
+        row.thumbnailRenderer?.musicThumbnailRenderer?.thumbnail?.thumbnails || [];
+
+      return {
+        id,
+        name: rawText(row.title),
+        img: formatThumbnailId(getThumbnail(thumbs)),
+        subscribers: rawText(row.subtitle),
+        type: "artist",
+      };
+    })
+    .filter((a): a is RelatedArtist => a !== null);
+}
+
 async function getDiscography(
   artistPayload: any,
   author: string,
@@ -279,26 +373,6 @@ async function getDiscography(
           .map((r) => r.album)
       : [],
   };
-}
-
-function getCarouselAlbums(
-  sections: any[],
-  author: string,
-  titleMatch: (t: string) => boolean,
-): { kind: string; album: ArtistAlbum }[] {
-  const section = sections.find((s) => {
-    const headerTitle = rawText(
-      s?.musicCarouselShelfRenderer?.header
-        ?.musicCarouselShelfBasicHeaderRenderer?.title,
-    );
-    return headerTitle && titleMatch(headerTitle);
-  });
-
-  const contents: any[] = section?.musicCarouselShelfRenderer?.contents || [];
-  return contents
-    .map((entry) => entry?.musicTwoRowItemRenderer)
-    .filter(Boolean)
-    .map((row) => mapDiscographyRow(row, author));
 }
 
 export async function getArtist(id: string): Promise<ArtistResponse> {
@@ -348,17 +422,25 @@ export async function getArtist(id: string): Promise<ArtistResponse> {
   }
 
   if (!albums.length) {
-    albums = getCarouselAlbums(sections, name, (t) => t === "Albums").map(
-      (r) => r.album,
-    );
-    eps = getCarouselAlbums(
+    albums = findCarouselContents(sections, (t) => t === "Albums")
+      .map((e) => e?.musicTwoRowItemRenderer)
+      .filter(Boolean)
+      .map((row) => mapDiscographyRow(row, name).album);
+
+    eps = findCarouselContents(
       sections,
-      name,
       (t) => t === "Singles" || t.includes("Singles"),
     )
+      .map((e) => e?.musicTwoRowItemRenderer)
+      .filter(Boolean)
+      .map((row) => mapDiscographyRow(row, name))
       .filter((r) => r.kind === "EP")
       .map((r) => r.album);
   }
+
+  // 3. Featured on playlists & Related artists
+  const featuredOn = parseFeaturedOn(sections, name);
+  const relatedArtists = parseRelatedArtists(sections);
 
   return {
     id,
@@ -367,6 +449,8 @@ export async function getArtist(id: string): Promise<ArtistResponse> {
     items,
     albums,
     eps,
+    featuredOn,
+    relatedArtists,
     type: "artist",
   };
 }

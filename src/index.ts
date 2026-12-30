@@ -1,4 +1,5 @@
 import { getArtist } from "./artist";
+import { getStoredArtist, upsertArtist, type Env } from "./db";
 import { CORS_HEADERS, json } from "./utils";
 
 interface ExecutionContextLike {
@@ -18,7 +19,7 @@ function getEdgeCache(): Cache | null {
 export default {
   async fetch(
     request: Request,
-    _env?: unknown,
+    env: Env = {},
     ctx?: ExecutionContextLike,
   ): Promise<Response> {
     if (request.method === "OPTIONS") {
@@ -36,6 +37,7 @@ export default {
             typeof (globalThis as any).Bun !== "undefined"
               ? `bun ${(globalThis as any).Bun.version}`
               : "cloudflare-workers",
+          d1: Boolean(env.DISCOVER_DB),
           endpoints: ["GET /artist?id=<browseId>"],
         },
         200,
@@ -53,14 +55,19 @@ export default {
         return json({ error: "Missing id parameter" }, 400);
       }
 
+      const refresh = url.searchParams.get("refresh") === "1";
+      const cacheControl =
+        "public, max-age=86400, s-maxage=86400, stale-while-revalidate=86400";
       const edgeCache = getEdgeCache();
-      if (edgeCache) {
+
+      // 1. Cloudflare edge cache
+      if (!refresh && edgeCache) {
         try {
           const cached = await edgeCache.match(request);
           if (cached) {
             const headers = new Headers(cached.headers);
             headers.set("Access-Control-Allow-Origin", "*");
-            headers.set("CF-Cache-Status", "HIT");
+            headers.set("X-Cache", "EDGE-HIT");
             return new Response(cached.body, {
               status: cached.status,
               statusText: cached.statusText,
@@ -72,19 +79,48 @@ export default {
         }
       }
 
+      // 2. D1 persistent store
+      const stored = await getStoredArtist(env.DISCOVER_DB, id);
+      if (!refresh && stored?.isFresh) {
+        const response = json(stored.data, 200, {
+          "Cache-Control": cacheControl,
+          "X-Cache": "D1-HIT",
+        });
+        if (edgeCache && ctx?.waitUntil) {
+          ctx.waitUntil(edgeCache.put(request, response.clone()));
+        }
+        return response;
+      }
+
+      // 3. Upstream YouTube Music InnerTube
       try {
         const data = await getArtist(id);
         const response = json(data, 200, {
-          "Cache-Control":
-            "public, max-age=86400, s-maxage=86400, stale-while-revalidate=86400",
+          "Cache-Control": cacheControl,
+          "X-Cache": "MISS",
         });
 
-        if (edgeCache && ctx?.waitUntil) {
-          ctx.waitUntil(edgeCache.put(request, response.clone()));
+        const tasks: Promise<unknown>[] = [];
+        if (env.DISCOVER_DB) tasks.push(upsertArtist(env.DISCOVER_DB, data));
+        if (edgeCache && !refresh) {
+          tasks.push(edgeCache.put(request, response.clone()));
+        }
+        if (tasks.length && ctx?.waitUntil) {
+          ctx.waitUntil(Promise.all(tasks));
+        } else if (tasks.length) {
+          await Promise.all(tasks);
         }
 
         return response;
       } catch (err: any) {
+        // Stale-if-error fallback from D1
+        if (stored) {
+          return json(stored.data, 200, {
+            "Cache-Control": "public, max-age=300",
+            "X-Cache": "D1-STALE",
+          });
+        }
+
         const status =
           typeof err?.status === "number" && err.status >= 400 && err.status < 600
             ? err.status
