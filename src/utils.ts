@@ -1,13 +1,14 @@
-const AVATAR_HOST = /(^|\.)(googleusercontent\.com|ggpht\.com)$/;
-
 export const ALLOWED_ORIGIN = "https://ytify.pp.ua";
 
 export const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": ALLOWED_ORIGIN,
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type",
+  "Access-Control-Allow-Headers": "Content-Type, x-discover-secret",
   Vary: "Origin",
 };
+
+export const YOUTUBE_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+export const ARTIST_ID_RE = /^UC[A-Za-z0-9_-]{22}$/;
 
 export function json(
   data: unknown,
@@ -91,3 +92,5 @@ export function rawText(node?: {
   }
   return "";
 }
+
+const AVATAR_HOST = /(^|\.)(googleusercontent\.com|ggpht\.com)$/;

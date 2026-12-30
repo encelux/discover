@@ -1,10 +1,27 @@
 import { getArtist } from "./artist";
-import { getStoredArtist, upsertArtist, type Env } from "./db";
-import { ALLOWED_ORIGIN, CORS_HEADERS, json } from "./utils";
+import {
+  getStoredArtist,
+  queryRelated,
+  upsertArtist,
+  upsertRelatedData,
+  type Env,
+  type TrackMetaInput,
+} from "./db";
+import {
+  ALLOWED_ORIGIN,
+  ARTIST_ID_RE,
+  CORS_HEADERS,
+  YOUTUBE_ID_RE,
+  json,
+} from "./utils";
 
 interface ExecutionContextLike {
   waitUntil(promise: Promise<unknown>): void;
 }
+
+const MAX_RELATED_BODY_BYTES = 8 * 1024;
+const MAX_RELATED_ITEMS = 12;
+const MAX_SEED_IDS = 30;
 
 function getEdgeCache(): Cache | null {
   try {
@@ -14,6 +31,36 @@ function getEdgeCache(): Cache | null {
   } catch {
     return null;
   }
+}
+
+function sanitizeOptionalNumber(raw: unknown): number | undefined {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) return undefined;
+  return Math.floor(n);
+}
+
+function sanitizeString(raw: unknown, maxLen: number): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  return trimmed.slice(0, maxLen);
+}
+
+function parseTrackMeta(raw: Record<string, unknown>, id: string): TrackMetaInput {
+  return {
+    id,
+    title: sanitizeString(raw.title, 200),
+    author: sanitizeString(raw.author, 120),
+    authorId: sanitizeString(raw.authorId, 64),
+    lengthSeconds: sanitizeOptionalNumber(raw.lengthSeconds),
+    genre: sanitizeString(raw.genre, 40),
+    viewCount: sanitizeOptionalNumber(raw.viewCount),
+    likeCount: sanitizeOptionalNumber(raw.likeCount),
+    published: sanitizeOptionalNumber(raw.published),
+    authorVerified:
+      typeof raw.authorVerified === "boolean" ? raw.authorVerified : undefined,
+    aiMade: typeof raw.aiMade === "boolean" ? raw.aiMade : undefined,
+  };
 }
 
 export default {
@@ -48,32 +95,45 @@ export default {
               ? `bun ${(globalThis as any).Bun.version}`
               : "cloudflare-workers",
           d1: Boolean(env.DISCOVER_DB),
-          endpoints: ["GET /artist?id=<browseId>"],
+          endpoints: [
+            "GET /artist?id=<UC...>",
+            "GET /related?ids=<id1,id2>&limit=20&minWeight=1",
+            "POST /related",
+          ],
         },
         200,
         { "Cache-Control": "no-store" },
       );
     }
 
+    // --- /artist (Edge cache -> D1 7d -> YTM InnerTube) ---
     if (path === "/artist") {
       if (request.method !== "GET") {
         return json({ error: "Method Not Allowed" }, 405);
       }
 
-      const id = url.searchParams.get("id")?.trim();
-      if (!id) {
-        return json({ error: "Missing id parameter" }, 400);
+      const id = url.searchParams.get("id")?.trim() || "";
+      if (!ARTIST_ID_RE.test(id)) {
+        return json({ error: "Invalid artist id" }, 400, {
+          "Cache-Control": "no-store",
+        });
       }
 
-      const refresh = url.searchParams.get("refresh") === "1";
+      const secret = request.headers.get("x-discover-secret") || "";
+      const refresh =
+        url.searchParams.get("refresh") === "1" &&
+        Boolean(env.ADMIN_SECRET) &&
+        secret === env.ADMIN_SECRET;
+
       const cacheControl =
         "public, max-age=86400, s-maxage=86400, stale-while-revalidate=86400";
+      const canonicalReq = new Request(`${url.origin}/artist?id=${id}`);
       const edgeCache = getEdgeCache();
 
-      // 1. Cloudflare edge cache
+      // 1. Cloudflare edge cache (canonical key ignores extra query params)
       if (!refresh && edgeCache) {
         try {
-          const cached = await edgeCache.match(request);
+          const cached = await edgeCache.match(canonicalReq);
           if (cached) {
             const headers = new Headers(cached.headers);
             headers.set("Access-Control-Allow-Origin", ALLOWED_ORIGIN);
@@ -98,7 +158,7 @@ export default {
           "X-Cache": "D1-HIT",
         });
         if (edgeCache && ctx?.waitUntil) {
-          ctx.waitUntil(edgeCache.put(request, response.clone()));
+          ctx.waitUntil(edgeCache.put(canonicalReq, response.clone()));
         }
         return response;
       }
@@ -113,8 +173,8 @@ export default {
 
         const tasks: Promise<unknown>[] = [];
         if (env.DISCOVER_DB) tasks.push(upsertArtist(env.DISCOVER_DB, data));
-        if (edgeCache && !refresh) {
-          tasks.push(edgeCache.put(request, response.clone()));
+        if (edgeCache) {
+          tasks.push(edgeCache.put(canonicalReq, response.clone()));
         }
         if (tasks.length && ctx?.waitUntil) {
           ctx.waitUntil(Promise.all(tasks));
@@ -124,7 +184,6 @@ export default {
 
         return response;
       } catch (err: any) {
-        // Stale-if-error fallback from D1
         if (stored) {
           return json(stored.data, 200, {
             "Cache-Control": "public, max-age=300",
@@ -142,6 +201,166 @@ export default {
           { "Cache-Control": "no-store" },
         );
       }
+    }
+
+    // --- /related (GET query / POST ingest for Invidious recommendedVideos) ---
+    if (path === "/related") {
+      if (!env.DISCOVER_DB) {
+        return json(
+          request.method === "GET"
+            ? { items: [] }
+            : { ok: false, error: "D1 not configured" },
+          request.method === "GET" ? 200 : 503,
+          { "Cache-Control": "no-store" },
+        );
+      }
+
+      if (request.method === "GET") {
+        const rawIds = [
+          ...(url.searchParams.get("ids") || "").split(","),
+          url.searchParams.get("id") || "",
+        ]
+          .map((s) => s.trim())
+          .filter((s) => YOUTUBE_ID_RE.test(s));
+
+        const uniqueIds = Array.from(new Set(rawIds)).sort().slice(0, MAX_SEED_IDS);
+        if (!uniqueIds.length) {
+          return json({ items: [] }, 200, { "Cache-Control": "no-store" });
+        }
+
+        const limit = Math.max(
+          1,
+          Math.min(50, Number(url.searchParams.get("limit")) || 20),
+        );
+        const minWeight = Math.max(
+          1,
+          Math.min(10, Number(url.searchParams.get("minWeight")) || 1),
+        );
+
+        const canonicalReq = new Request(
+          `${url.origin}/related?ids=${uniqueIds.join(",")}&limit=${limit}&minWeight=${minWeight}`,
+        );
+        const edgeCache = getEdgeCache();
+        if (edgeCache) {
+          try {
+            const cached = await edgeCache.match(canonicalReq);
+            if (cached) {
+              const headers = new Headers(cached.headers);
+              headers.set("Access-Control-Allow-Origin", ALLOWED_ORIGIN);
+              headers.set("Vary", "Origin");
+              headers.set("X-Cache", "EDGE-HIT");
+              return new Response(cached.body, {
+                status: cached.status,
+                statusText: cached.statusText,
+                headers,
+              });
+            }
+          } catch {}
+        }
+
+        const items = await queryRelated(
+          env.DISCOVER_DB,
+          uniqueIds,
+          limit,
+          minWeight,
+        );
+        const response = json({ items }, 200, {
+          "Cache-Control": "public, max-age=300, s-maxage=300",
+          "X-Cache": "D1-QUERY",
+        });
+        if (edgeCache && ctx?.waitUntil) {
+          ctx.waitUntil(edgeCache.put(canonicalReq, response.clone()));
+        }
+        return response;
+      }
+
+      if (request.method === "POST") {
+        if (env.INGEST_SECRET) {
+          const secret = request.headers.get("x-discover-secret") || "";
+          if (secret !== env.INGEST_SECRET) {
+            return json({ error: "Forbidden" }, 403, {
+              "Cache-Control": "no-store",
+            });
+          }
+        }
+
+        const contentLength = Number(request.headers.get("Content-Length") || 0);
+        if (contentLength > MAX_RELATED_BODY_BYTES) {
+          return json({ error: "Payload too large" }, 413, {
+            "Cache-Control": "no-store",
+          });
+        }
+
+        const rawTextBody = await request.text();
+        if (rawTextBody.length > MAX_RELATED_BODY_BYTES) {
+          return json({ error: "Payload too large" }, 413, {
+            "Cache-Control": "no-store",
+          });
+        }
+
+        let body: Record<string, unknown>;
+        try {
+          const parsed = JSON.parse(rawTextBody);
+          if (!parsed || typeof parsed !== "object") throw new Error("not object");
+          body = parsed as Record<string, unknown>;
+        } catch {
+          return json({ error: "Invalid JSON" }, 400, {
+            "Cache-Control": "no-store",
+          });
+        }
+
+        const srcId = typeof body.id === "string" ? body.id.trim() : "";
+        if (!YOUTUBE_ID_RE.test(srcId)) {
+          return json({ error: "Invalid video id" }, 400, {
+            "Cache-Control": "no-store",
+          });
+        }
+
+        const rawRelated = Array.isArray(body.related) ? body.related : [];
+        const seen = new Set<string>();
+        const relatedIds: string[] = [];
+        const relatedMeta: TrackMetaInput[] = [];
+
+        for (const item of rawRelated) {
+          if (relatedIds.length >= MAX_RELATED_ITEMS) break;
+          if (typeof item === "string") {
+            const dst = item.trim();
+            if (YOUTUBE_ID_RE.test(dst) && dst !== srcId && !seen.has(dst)) {
+              seen.add(dst);
+              relatedIds.push(dst);
+            }
+          } else if (item && typeof item === "object") {
+            const obj = item as Record<string, unknown>;
+            const dst = typeof obj.id === "string" ? obj.id.trim() : "";
+            if (YOUTUBE_ID_RE.test(dst) && dst !== srcId && !seen.has(dst)) {
+              seen.add(dst);
+              relatedIds.push(dst);
+              const meta = parseTrackMeta(obj, dst);
+              if (meta.title) relatedMeta.push(meta);
+            }
+          }
+        }
+
+        if (!relatedIds.length) {
+          return json({ error: "No valid related ids" }, 400, {
+            "Cache-Control": "no-store",
+          });
+        }
+
+        const srcMeta = parseTrackMeta(body, srcId);
+        const edgesStored = await upsertRelatedData(
+          env.DISCOVER_DB,
+          srcMeta,
+          relatedIds,
+          relatedMeta,
+        );
+
+        return json({ ok: true, id: srcId, edgesStored }, 200, {
+          "Cache-Control": "no-store",
+        });
+      }
+
+      return json({ error: "Method Not Allowed" }, 405);
     }
 
     return json({ error: "Not Found" }, 404);

@@ -1,31 +1,26 @@
 # discover
 
-Zero-dependency Discovery API for ytify, compatible with both **Bun** and **Cloudflare Workers** (+ optional **Cloudflare D1**).
+Zero-dependency Discovery API for ytify, compatible with both **Bun** and **Cloudflare Workers** + **Cloudflare D1**.
 
 ## Endpoints
 
 - `GET /` — health, runtime, and D1 binding status
-- `GET /artist?id=<browseId>` — returns `{ id, name, img, items, albums, eps, featuredOn, relatedArtists, type: "artist" }`
-  - Cache order: Edge cache (`caches.default`) → D1 `artists` (7-day TTL, stale-if-error fallback) → YouTube Music InnerTube.
-  - Append `&refresh=1` to bypass cache.
+- `GET /artist?id=<UC...>` — returns `{ id, name, img, items, albums, eps, featuredOn, relatedArtists, type: "artist" }`
+  - Cache order: Edge cache (canonical key `/artist?id=<id>`, 24h) → D1 `artists` (7-day TTL, `D1-STALE` fallback) → YouTube Music InnerTube.
+  - `?refresh=1` requires `x-discover-secret` matching `ADMIN_SECRET`.
+- `POST /related` — zero-credit ingest for Invidious `recommendedVideos[]` edges + optional played-video metadata (`track_meta`).
+  - Strict 11-char ID validation, max 12 unique edges per call, rejects self-loops, 8 KB body cap.
+  - Optionally gated by `INGEST_SECRET` via `x-discover-secret`.
+- `GET /related?ids=<id1,id2>&limit=20&minWeight=1` — returns ranked 1-hop related items joined with `track_meta` (cached 5 min on edge with sorted canonical key).
 
-## Run locally with Bun
+## Security
+
+- CORS and `Origin`/`Referer` strictly restricted to `https://ytify.pp.ua`.
+- D1 schema ([migrations/0001_init.sql](migrations/0001_init.sql)) stores `artists`, `track_meta`, and `related_edges` (no playback URLs, no credits).
+
+## Run / deploy
 
 ```bash
 bun run dev
-curl "http://localhost:3000/artist?id=UC_kRDKYrUlrbtrSiyu5Tflg"
-```
-
-## Cloudflare D1 setup
-
-```bash
-wrangler d1 create ytify-discover
-# Paste database_id into wrangler.toml and uncomment [[d1_databases]]
-wrangler d1 migrations apply ytify-discover --remote
 bun run cf:deploy
 ```
-
-The schema ([migrations/0001_init.sql](migrations/0001_init.sql)) creates:
-- `artists` — full serialized artist responses (`items`, `albums`, `eps`, `featuredOn`, `relatedArtists`)
-- `track_meta` — metadata index for `plan-discovery.md`
-- `related_edges` — persistent `src -> dst` related-streams graph with reverse index on `dst`
