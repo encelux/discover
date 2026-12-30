@@ -1,6 +1,7 @@
-import { getArtist } from "./artist";
+import { getArtist, type ArtistPlaylist, type RelatedArtist } from "./artist";
 import {
   getStoredArtist,
+  getStoredArtistsBatch,
   queryRelated,
   upsertArtist,
   upsertRelatedData,
@@ -97,6 +98,7 @@ export default {
           d1: Boolean(env.DISCOVER_DB),
           endpoints: [
             "GET /artist?id=<UC...>",
+            "GET /featured?artistIds=<UC1,UC2>&limit=20",
             "GET /related?ids=<id1,id2>&limit=20&minWeight=1",
             "POST /related",
           ],
@@ -201,6 +203,163 @@ export default {
           { "Cache-Control": "no-store" },
         );
       }
+    }
+
+    // --- /featured (D1 batch read -> lazy YTM fill -> smarter playlists + relatedArtists) ---
+    if (path === "/featured") {
+      if (request.method !== "GET") {
+        return json({ error: "Method Not Allowed" }, 405);
+      }
+
+      const artistIds = Array.from(
+        new Set(
+          (url.searchParams.get("artistIds") || "")
+            .split(",")
+            .map((s) => s.trim())
+            .filter((s) => ARTIST_ID_RE.test(s)),
+        ),
+      ).slice(0, 20);
+
+      const limit = Math.max(
+        1,
+        Math.min(30, Number(url.searchParams.get("limit")) || 20),
+      );
+
+      if (!artistIds.length) {
+        return json(
+          { featuredPlaylists: [], artists: [], relatedArtists: [] },
+          200,
+          { "Cache-Control": "no-store" },
+        );
+      }
+
+      const canonicalKey = [...artistIds].sort().join(",");
+      const canonicalReq = new Request(
+        `${url.origin}/featured?artistIds=${canonicalKey}&limit=${limit}`,
+      );
+      const edgeCache = getEdgeCache();
+      if (edgeCache) {
+        try {
+          const cached = await edgeCache.match(canonicalReq);
+          if (cached) {
+            const headers = new Headers(cached.headers);
+            headers.set("Access-Control-Allow-Origin", ALLOWED_ORIGIN);
+            headers.set("Vary", "Origin");
+            headers.set("X-Cache", "EDGE-HIT");
+            return new Response(cached.body, {
+              status: cached.status,
+              statusText: cached.statusText,
+              headers,
+            });
+          }
+        } catch {}
+      }
+
+      const storedMap = await getStoredArtistsBatch(env.DISCOVER_DB, artistIds);
+      const resolved = new Map<string, Awaited<ReturnType<typeof getArtist>>>();
+      const missing: string[] = [];
+
+      for (const id of artistIds) {
+        const hit = storedMap.get(id);
+        if (hit?.isFresh) {
+          resolved.set(id, hit.data);
+        } else {
+          if (hit) resolved.set(id, hit.data); // stale fallback
+          missing.push(id);
+        }
+      }
+
+      // Fetch up to 5 missing/stale artists per request to stay fast & avoid bursts.
+      const toFetch = missing.slice(0, 5);
+      const writeTasks: Promise<unknown>[] = [];
+      if (toFetch.length) {
+        await Promise.allSettled(
+          toFetch.map(async (id) => {
+            try {
+              const fresh = await getArtist(id);
+              resolved.set(id, fresh);
+              if (env.DISCOVER_DB) {
+                writeTasks.push(upsertArtist(env.DISCOVER_DB, fresh));
+              }
+            } catch {}
+          }),
+        );
+      }
+
+      // 1. Artists array for ArtistCarousel (preserving caller's order)
+      const artists = artistIds
+        .map((id) => resolved.get(id))
+        .filter((a): a is NonNullable<typeof a> => Boolean(a && a.name))
+        .map((a) => ({
+          id: a.id,
+          name: a.name,
+          img: a.img,
+          type: "artist" as const,
+        }))
+        .slice(0, limit);
+
+      // 2. Shared "Featured on" playlists ranked by overlap count across favorite artists
+      const playlistMap = new Map<
+        string,
+        { playlist: ArtistPlaylist; count: number; order: number }
+      >();
+      artistIds.forEach((id, idx) => {
+        const artist = resolved.get(id);
+        if (!artist?.featuredOn?.length) return;
+        for (const p of artist.featuredOn) {
+          if (!p?.id) continue;
+          const existing = playlistMap.get(p.id);
+          if (existing) existing.count++;
+          else playlistMap.set(p.id, { playlist: p, count: 1, order: idx });
+        }
+      });
+
+      const featuredPlaylists = [...playlistMap.values()]
+        .sort((a, b) => b.count - a.count || a.order - b.order)
+        .slice(0, 12)
+        .sort((a, b) => a.order - b.order)
+        .map((entry) => entry.playlist);
+
+      // 3. Collaborative relatedArtists (exclude artists already in caller's list)
+      const seedSet = new Set(artistIds);
+      const relatedMap = new Map<
+        string,
+        { artist: RelatedArtist; count: number; order: number }
+      >();
+      artistIds.forEach((id, idx) => {
+        const artist = resolved.get(id);
+        if (!artist?.relatedArtists?.length) return;
+        for (const rel of artist.relatedArtists) {
+          if (!rel?.id || seedSet.has(rel.id)) continue;
+          const existing = relatedMap.get(rel.id);
+          if (existing) existing.count++;
+          else relatedMap.set(rel.id, { artist: rel, count: 1, order: idx });
+        }
+      });
+
+      const relatedArtists = [...relatedMap.values()]
+        .sort((a, b) => b.count - a.count || a.order - b.order)
+        .slice(0, 12)
+        .map((entry) => entry.artist);
+
+      const response = json(
+        { featuredPlaylists, artists, relatedArtists },
+        200,
+        {
+          "Cache-Control":
+            "public, max-age=3600, s-maxage=3600, stale-while-revalidate=1800",
+          "X-Cache": toFetch.length ? "D1-PARTIAL" : "D1-HIT",
+        },
+      );
+
+      if (edgeCache) writeTasks.push(edgeCache.put(canonicalReq, response.clone()));
+      if (writeTasks.length && ctx?.waitUntil) {
+        ctx.waitUntil(Promise.all(writeTasks));
+      } else if (writeTasks.length) {
+        await Promise.all(writeTasks);
+      }
+
+      return response;
     }
 
     // --- /related (GET query / POST ingest for Invidious recommendedVideos) ---

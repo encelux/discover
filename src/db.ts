@@ -81,6 +81,35 @@ export async function getStoredArtist(
   }
 }
 
+export async function getStoredArtistsBatch(
+  db: D1DatabaseLike | undefined,
+  ids: string[],
+): Promise<Map<string, StoredArtist>> {
+  const map = new Map<string, StoredArtist>();
+  if (!db || !ids.length) return map;
+  const placeholders = ids.map((_, i) => `?${i + 1}`).join(",");
+  try {
+    const res = await db
+      .prepare(
+        `SELECT id, data_json, updated_at FROM artists WHERE id IN (${placeholders})`,
+      )
+      .bind(...ids)
+      .all<{ id: string; data_json: string; updated_at: number }>();
+    const nowSec = Math.floor(Date.now() / 1000);
+    for (const row of res.results || []) {
+      if (!row?.id || !row?.data_json) continue;
+      map.set(row.id, {
+        data: JSON.parse(row.data_json) as ArtistResponse,
+        updatedAt: row.updated_at,
+        isFresh: nowSec - row.updated_at < ARTIST_TTL_SEC,
+      });
+    }
+  } catch (err) {
+    console.warn("[d1] getStoredArtistsBatch failed:", err);
+  }
+  return map;
+}
+
 export async function upsertArtist(
   db: D1DatabaseLike | undefined,
   artist: ArtistResponse,
