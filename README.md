@@ -1,20 +1,18 @@
 # discover
 
-Minimal, zero-dependency album search test API compatible with both **Bun** and **Cloudflare Workers**.
+Zero-dependency Discovery API for ytify, compatible with both **Bun** and **Cloudflare Workers**.
 
 ## Endpoints
 
 - `GET /` — health & runtime info
-- `GET /search-albums?q=<query>` — searches YouTube Music albums via InnerTube (`music.youtube.com/youtubei/v1/search`)
-- `GET /search?q=<query>&f=album` — alias for `/search-albums`
-- Append `&raw=1` to include the raw InnerTube response payload.
+- `GET /artist?id=<browseId>` — fetches artist metadata, songs, albums, and EPs from YouTube Music InnerTube (`music.youtube.com/youtubei/v1/browse`).
 
 ## Run locally with Bun
 
 ```bash
 bun run dev
 # Test:
-curl "http://localhost:3000/search-albums?q=daft+punk"
+curl "http://localhost:3000/artist?id=UC_x5XG1OV2P6uZZ5FSM9Ttw"
 ```
 
 ## Run / deploy with Cloudflare Workers
